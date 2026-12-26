@@ -717,7 +717,7 @@ impl EffectEstimator {
                 treated += usize::from(cause == Ternary::Pos);
             }
         }
-        (matched > 0).then(|| treated as f64 / matched as f64)
+        (matched > 0).then_some(treated as f64 / matched as f64)
     }
 }
 
