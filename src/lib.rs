@@ -9,7 +9,8 @@
 //! - `CausalDiscovery` — learn causal structure from observational data
 //! - `EffectEstimator` — estimate causal effects (ATE, CATE, etc.)
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Ternary value: -1, 0, or +1
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,38 +38,27 @@ impl Ternary {
         }
     }
 
+    /// The next value of a fixed per-thread sequence. It starts from the same
+    /// seed on every thread, so it is repeatable and not for security.
     pub fn random() -> Self {
-        match rand_ternary() {
-            0 => Ternary::Neg,
-            1 => Ternary::Zero,
-            _ => Ternary::Pos,
+        thread_local! {
+            static STATE: Cell<u64> = const { Cell::new(12345) };
         }
+        STATE.with(|s| {
+            let v = s
+                .get()
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s.set(v);
+            match (v >> 33) % 3 {
+                0 => Ternary::Neg,
+                1 => Ternary::Zero,
+                _ => Ternary::Pos,
+            }
+        })
     }
 }
 
-fn rand_ternary() -> u8 {
-    // Simple deterministic-ish spread; users call with varying seeds
-    static mut COUNTER: u8 = 0;
-    unsafe {
-        // We avoid unsafe in public API; this is internal-only
-        // Actually let's use a simple approach without unsafe
-    }
-    // Use a simple linear congruential approach via thread local
-    use std::cell::Cell;
-    thread_local! {
-        static STATE: Cell<u64> = Cell::new(12345);
-    }
-    STATE.with(|s| {
-        let mut v = s.get();
-        v = v
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        s.set(v);
-        ((v >> 33) % 3) as u8
-    })
-}
-
-/// A node in a causal DAG
 #[derive(Debug, Clone)]
 pub struct CausalNode {
     pub id: usize,
@@ -94,6 +84,12 @@ pub struct CausalDAG {
     parents: HashMap<usize, Vec<usize>>, // child -> parents
 }
 
+impl Default for CausalDAG {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CausalDAG {
     pub fn new() -> Self {
         CausalDAG {
@@ -115,8 +111,15 @@ impl CausalDAG {
         id
     }
 
+    /// Adds `from -> to`. Returns `false`, changing nothing, for an unknown
+    /// node, a self loop, a repeated edge, a cycle or a non-finite strength.
     pub fn add_edge(&mut self, from: usize, to: usize, strength: f64) -> bool {
-        if from >= self.nodes.len() || to >= self.nodes.len() || from == to {
+        if from >= self.nodes.len()
+            || to >= self.nodes.len()
+            || from == to
+            || !strength.is_finite()
+            || self.edges.iter().any(|e| e.from == from && e.to == to)
+        {
             return false;
         }
         // Check if adding this edge creates a cycle
@@ -187,9 +190,14 @@ impl CausalDAG {
         result
     }
 
-    pub fn set_node_value(&mut self, node: usize, value: Ternary) {
-        if node < self.nodes.len() {
-            self.nodes[node].value = value;
+    /// Returns `false` if there is no such node.
+    pub fn set_node_value(&mut self, node: usize, value: Ternary) -> bool {
+        match self.nodes.get_mut(node) {
+            Some(n) => {
+                n.value = value;
+                true
+            }
+            None => false,
         }
     }
 
@@ -260,7 +268,13 @@ impl CausalDAG {
     }
 
     /// d-separation test: are X and Y d-separated given Z?
-    pub fn d_separated(&self, x: usize, y: usize, z: &HashSet<usize>) -> bool {
+    /// Whether `z` d-separates `x` from `y`. `None` (not known) if any node
+    /// does not exist or `x == y`.
+    pub fn d_separated(&self, x: usize, y: usize, z: &HashSet<usize>) -> Option<bool> {
+        let n = self.nodes.len();
+        if x >= n || y >= n || x == y || z.iter().any(|&v| v >= n) {
+            return None;
+        }
         // Use the bayes-ball algorithm
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
@@ -301,7 +315,7 @@ impl CausalDAG {
             }
         }
 
-        !reachable.contains(&y)
+        Some(!reachable.contains(&y))
     }
 }
 
@@ -318,33 +332,36 @@ impl Intervention {
     }
 
     /// Apply intervention to a DAG: set node value and cut incoming edges
-    pub fn apply(&self, dag: &mut CausalDAG) {
-        dag.set_node_value(self.node, self.value);
-        // Cut all incoming edges to the intervened node
-        let parents_to_remove: Vec<usize> =
-            dag.parents.get(&self.node).cloned().unwrap_or_default();
+    /// Forces the node to the value, cuts its incoming edges and propagates.
+    /// Returns `false`, changing nothing, if there is no such node.
+    pub fn apply(&self, dag: &mut CausalDAG) -> bool {
+        if !dag.set_node_value(self.node, self.value) {
+            return false;
+        }
+        let parents_to_remove = dag.parents.remove(&self.node).unwrap_or_default();
         dag.edges.retain(|e| e.to != self.node);
-        dag.parents.insert(self.node, Vec::new());
-        // Clean up adj: remove self.node from parent adjacency lists
         for p in &parents_to_remove {
             if let Some(children) = dag.adj.get_mut(p) {
                 children.retain(|&c| c != self.node);
             }
         }
         dag.propagate();
+        true
     }
 
-    /// Compute the interventional distribution: P(Y | do(X = x))
-    pub fn interventional_value(&self, dag: &CausalDAG, outcome_node: usize) -> Ternary {
+    /// The outcome under this intervention; `None` if either node is unknown.
+    pub fn interventional_value(&self, dag: &CausalDAG, outcome_node: usize) -> Option<Ternary> {
         let mut modified = dag.clone();
-        self.apply(&mut modified);
-        modified
-            .get_node_value(outcome_node)
-            .unwrap_or(Ternary::Zero)
+        if !self.apply(&mut modified) {
+            return None;
+        }
+        modified.get_node_value(outcome_node)
     }
 }
 
-/// Counterfactual reasoning engine
+/// Counterfactuals in the deterministic model that the DAG defines: nodes
+/// without parents are the background conditions, every other node is computed
+/// from its parents by [`CausalDAG::propagate`]. No probabilities are involved.
 #[derive(Debug, Clone)]
 pub struct CounterfactualEngine {
     dag: CausalDAG,
@@ -355,61 +372,72 @@ impl CounterfactualEngine {
         CounterfactualEngine { dag }
     }
 
-    /// Given observed values, what would Y have been if X had been x?
+    /// Takes observed root values from `observed` (unobserved roots keep their
+    /// stored value), then intervenes. `None` if a node is unknown, or if an
+    /// observation cannot happen in this model.
     pub fn counterfactual(
         &self,
         observed: &[(usize, Ternary)],
         intervention_node: usize,
         counterfactual_value: Ternary,
         outcome_node: usize,
-    ) -> Ternary {
-        // Step 1: Abduction - compute exogenous variables consistent with observations
-        let mut abduced = self.dag.clone();
+    ) -> Option<Ternary> {
+        let mut world = self.dag.clone();
         for &(node, value) in observed {
-            abduced.set_node_value(node, value);
+            if !world.set_node_value(node, value) {
+                return None;
+            }
         }
-
-        // Step 2: Action - apply intervention
-        let intervention = Intervention::new(intervention_node, counterfactual_value);
-        intervention.apply(&mut abduced);
-
-        // Step 3: Prediction - read outcome
-        abduced
-            .get_node_value(outcome_node)
-            .unwrap_or(Ternary::Zero)
+        world.propagate();
+        if observed
+            .iter()
+            .any(|&(node, value)| world.get_node_value(node) != Some(value))
+        {
+            return None;
+        }
+        Intervention::new(intervention_node, counterfactual_value)
+            .interventional_value(&world, outcome_node)
     }
 
-    /// Compute the "necessity" of a cause: would Y still have happened without X?
+    /// But-for test against a `Zero` cause: with the cause at `cause_value` the
+    /// effect is `observed_effect`; would it differ with the cause at `Zero`?
+    /// `None` if a node is unknown, `cause_value` is `Zero`, or the model does
+    /// not give `observed_effect` under `cause_value`.
     pub fn necessity(
         &self,
         cause_node: usize,
         cause_value: Ternary,
         effect_node: usize,
         observed_effect: Ternary,
-    ) -> bool {
-        let mut dag_without = self.dag.clone();
-        // Set cause to neutral
-        dag_without.set_node_value(cause_node, Ternary::Zero);
-        dag_without.propagate();
-        let effect_without = dag_without
-            .get_node_value(effect_node)
-            .unwrap_or(Ternary::Zero);
-        effect_without != observed_effect
+    ) -> Option<bool> {
+        if cause_value == Ternary::Zero {
+            return None;
+        }
+        let under =
+            |v| Intervention::new(cause_node, v).interventional_value(&self.dag, effect_node);
+        if under(cause_value)? != observed_effect {
+            return None;
+        }
+        Some(under(Ternary::Zero)? != observed_effect)
     }
 
-    /// Compute the "sufficiency" of a cause: does X always produce Y?
-    pub fn sufficiency(&self, cause_node: usize, cause_value: Ternary, effect_node: usize) -> bool {
-        let mut dag_with = self.dag.clone();
-        dag_with.set_node_value(cause_node, cause_value);
-        dag_with.propagate();
-        let effect_with = dag_with
-            .get_node_value(effect_node)
-            .unwrap_or(Ternary::Zero);
-        effect_with.value() * cause_value.value() > 0
+    /// Whether forcing the cause to `cause_value` gives the effect the same
+    /// sign. `None` if a node is unknown or `cause_value` is `Zero`.
+    pub fn sufficiency(
+        &self,
+        cause_node: usize,
+        cause_value: Ternary,
+        effect_node: usize,
+    ) -> Option<bool> {
+        if cause_value == Ternary::Zero {
+            return None;
+        }
+        let effect = Intervention::new(cause_node, cause_value)
+            .interventional_value(&self.dag, effect_node)?;
+        Some(effect.value() * cause_value.value() > 0)
     }
 }
 
-/// Observational sample: mapping from node index to observed ternary value
 pub type Sample = HashMap<usize, Ternary>;
 
 /// Causal discovery from observational data
@@ -426,120 +454,101 @@ impl CausalDiscovery {
     }
 
     /// Compute correlation between two variables across samples
-    pub fn correlation(samples: &[Sample], x: usize, y: usize) -> f64 {
-        let n = samples.len() as f64;
-        if n == 0.0 {
-            return 0.0;
+    /// Pearson correlation. `None` if there are no samples, a sample lacks
+    /// either variable, or either variable never varies.
+    pub fn correlation(samples: &[Sample], x: usize, y: usize) -> Option<f64> {
+        let pairs = Self::pairs(samples, x, y)?;
+        let n = pairs.len() as f64;
+        let mean_x = pairs.iter().map(|p| p.0 as f64).sum::<f64>() / n;
+        let mean_y = pairs.iter().map(|p| p.1 as f64).sum::<f64>() / n;
+        let (mut cov, mut var_x, mut var_y) = (0.0, 0.0, 0.0);
+        for &(vx, vy) in &pairs {
+            let (dx, dy) = (vx as f64 - mean_x, vy as f64 - mean_y);
+            cov += dx * dy;
+            var_x += dx * dx;
+            var_y += dy * dy;
         }
-        let mean_x: f64 = samples
+        let constant = |f: fn(&(i8, i8)) -> i8| pairs.iter().all(|p| f(p) == f(&pairs[0]));
+        if constant(|p| p.0) || constant(|p| p.1) {
+            return None;
+        }
+        Some(cov / (var_x.sqrt() * var_y.sqrt()))
+    }
+
+    fn pairs(samples: &[Sample], x: usize, y: usize) -> Option<Vec<(i8, i8)>> {
+        if samples.is_empty() {
+            return None;
+        }
+        samples
             .iter()
-            .map(|s| s.get(&x).map(|v| v.value() as f64).unwrap_or(0.0))
-            .sum::<f64>()
-            / n;
-        let mean_y: f64 = samples
-            .iter()
-            .map(|s| s.get(&y).map(|v| v.value() as f64).unwrap_or(0.0))
-            .sum::<f64>()
-            / n;
-
-        let mut cov = 0.0;
-        let mut var_x = 0.0;
-        let mut var_y = 0.0;
-        for s in samples {
-            let vx = s.get(&x).map(|v| v.value() as f64).unwrap_or(0.0);
-            let vy = s.get(&y).map(|v| v.value() as f64).unwrap_or(0.0);
-            cov += (vx - mean_x) * (vy - mean_y);
-            var_x += (vx - mean_x).powi(2);
-            var_y += (vy - mean_y).powi(2);
-        }
-        if var_x == 0.0 || var_y == 0.0 {
-            return 0.0;
-        }
-        cov / (var_x.sqrt() * var_y.sqrt())
+            .map(|s| Some((s.get(&x)?.value(), s.get(&y)?.value())))
+            .collect()
     }
 
-    /// Simple PC-algorithm style discovery using conditional independence
-    pub fn discover(&self, samples: &[Sample], threshold: f64) -> CausalDAG {
+    /// Pairs `(i, j, r)`, `i < j`, whose correlation `r` has `|r| > threshold`.
+    /// These are associations, not causes: they have no direction, and the
+    /// threshold is not a significance test. A variable that never varies is in
+    /// no pair. `None` if `threshold` is NaN, there are no samples, or a sample
+    /// lacks a variable.
+    pub fn discover(&self, samples: &[Sample], threshold: f64) -> Option<Vec<(usize, usize, f64)>> {
+        self.associations(samples, threshold, |x, y| {
+            Self::correlation(samples, x, y).map_or((0.0, false), |r| (r, r.abs() > threshold))
+        })
+    }
+
+    /// Like [`Self::discover`], scored by the plug-in mutual information in
+    /// nats, keeping pairs with a score above `threshold`.
+    pub fn discover_mutual_info(
+        &self,
+        samples: &[Sample],
+        threshold: f64,
+    ) -> Option<Vec<(usize, usize, f64)>> {
+        self.associations(samples, threshold, |x, y| {
+            let mi = Self::pairs(samples, x, y).map_or(0.0, |p| Self::mutual_info(&p));
+            (mi, mi > threshold)
+        })
+    }
+
+    fn associations(
+        &self,
+        samples: &[Sample],
+        threshold: f64,
+        score: impl Fn(usize, usize) -> (f64, bool),
+    ) -> Option<Vec<(usize, usize, f64)>> {
         let n = self.node_names.len();
-        let mut dag = CausalDAG::new();
-
-        // Add all nodes
-        for name in &self.node_names {
-            dag.add_node(name, Ternary::Zero);
+        let complete =
+            !samples.is_empty() && samples.iter().all(|s| (0..n).all(|i| s.contains_key(&i)));
+        if threshold.is_nan() || !complete {
+            return None;
         }
-
-        // Compute pairwise correlations
-        let mut adj_matrix = vec![vec![0.0f64; n]; n];
+        let mut found = Vec::new();
         for i in 0..n {
             for j in (i + 1)..n {
-                let corr = Self::correlation(samples, i, j);
-                if corr.abs() > threshold {
-                    adj_matrix[i][j] = corr;
-                    adj_matrix[j][i] = corr;
+                let (value, keep) = score(i, j);
+                if keep {
+                    found.push((i, j, value));
                 }
             }
         }
-
-        // Orient edges: assume temporal ordering (earlier -> later)
-        for i in 0..n {
-            for j in (i + 1)..n {
-                if adj_matrix[i][j].abs() > threshold {
-                    let _ = dag.add_edge(i, j, adj_matrix[i][j]);
-                }
-            }
-        }
-
-        dag
+        Some(found)
     }
 
-    /// Discover using mutual information approximation
-    pub fn discover_mutual_info(&self, samples: &[Sample], threshold: f64) -> CausalDAG {
-        let n = self.node_names.len();
-        let mut dag = CausalDAG::new();
-        for name in &self.node_names {
-            dag.add_node(name, Ternary::Zero);
+    fn mutual_info(pairs: &[(i8, i8)]) -> f64 {
+        let n = pairs.len() as f64;
+        let mut joint = [[0usize; 3]; 3];
+        let (mut mx, mut my) = ([0usize; 3], [0usize; 3]);
+        for &(x, y) in pairs {
+            let (i, j) = ((x + 1) as usize, (y + 1) as usize);
+            joint[i][j] += 1;
+            mx[i] += 1;
+            my[j] += 1;
         }
-
-        // Simple MI approximation for ternary variables
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let mi = self.approximate_mi(samples, i, j);
-                if mi > threshold {
-                    let _ = dag.add_edge(i, j, mi);
-                }
-            }
-        }
-
-        dag
-    }
-
-    fn approximate_mi(&self, samples: &[Sample], x: usize, y: usize) -> f64 {
-        let n = samples.len() as f64;
-        if n == 0.0 {
-            return 0.0;
-        }
-
-        // Count joint and marginal frequencies
-        let mut joint = vec![vec![0usize; 3]; 3]; // [-1,0,1] x [-1,0,1]
-        let mut mx = vec![0usize; 3];
-        let mut my = vec![0usize; 3];
-
-        for s in samples {
-            let vx = s.get(&x).map(|v| (v.value() + 1) as usize).unwrap_or(1);
-            let vy = s.get(&y).map(|v| (v.value() + 1) as usize).unwrap_or(1);
-            joint[vx][vy] += 1;
-            mx[vx] += 1;
-            my[vy] += 1;
-        }
-
         let mut mi = 0.0;
         for i in 0..3 {
             for j in 0..3 {
-                if joint[i][j] > 0 && mx[i] > 0 && my[j] > 0 {
+                if joint[i][j] > 0 {
                     let pxy = joint[i][j] as f64 / n;
-                    let px = mx[i] as f64 / n;
-                    let py = my[j] as f64 / n;
-                    mi += pxy * (pxy / (px * py)).ln();
+                    mi += pxy * (pxy * n * n / (mx[i] as f64 * my[j] as f64)).ln();
                 }
             }
         }
@@ -547,7 +556,8 @@ impl CausalDiscovery {
     }
 }
 
-/// Effect estimation result
+/// Interventions on the DAG model: the outcome under `do(cause)` set to each
+/// value, and `average_treatment_effect = effect_positive - effect_negative`.
 #[derive(Debug, Clone)]
 pub struct EffectEstimate {
     pub average_treatment_effect: f64,
@@ -556,7 +566,39 @@ pub struct EffectEstimate {
     pub effect_neutral: f64,
 }
 
-/// Estimate causal effects
+/// Why an effect could not be estimated from samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectError {
+    /// There are no samples (for `cate`: none that meet the condition).
+    NoSamples,
+    /// A sample has no value for this node.
+    MissingValue(usize),
+    /// Some stratum of the confounders lacks treated (+1) or control (-1) samples.
+    NoOverlap,
+    /// A confounder is the cause or the outcome itself.
+    BadAdjustmentSet,
+}
+
+impl std::fmt::Display for EffectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EffectError::NoSamples => write!(f, "no samples"),
+            EffectError::MissingValue(n) => write!(f, "a sample has no value for node {n}"),
+            EffectError::NoOverlap => {
+                write!(f, "a stratum lacks treated or control samples")
+            }
+            EffectError::BadAdjustmentSet => {
+                write!(f, "a confounder is the cause or the outcome")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EffectError {}
+
+/// Stratum size, then (sum, count) of the outcome for control and for treated.
+type Stratum = (f64, [(f64, f64); 2]);
+
 pub struct EffectEstimator {
     dag: CausalDAG,
 }
@@ -566,81 +608,77 @@ impl EffectEstimator {
         EffectEstimator { dag }
     }
 
-    /// Compute Average Treatment Effect (ATE) via do-calculus
-    pub fn ate(&self, cause_node: usize, outcome_node: usize) -> EffectEstimate {
-        // P(Y|do(X=1)) - P(Y|do(X=-1))
-        let mut dag_pos = self.dag.clone();
-        let int_pos = Intervention::new(cause_node, Ternary::Pos);
-        int_pos.apply(&mut dag_pos);
-        let y_pos = dag_pos
-            .get_node_value(outcome_node)
-            .unwrap_or(Ternary::Zero)
-            .value() as f64;
-
-        let mut dag_neg = self.dag.clone();
-        let int_neg = Intervention::new(cause_node, Ternary::Neg);
-        int_neg.apply(&mut dag_neg);
-        let y_neg = dag_neg
-            .get_node_value(outcome_node)
-            .unwrap_or(Ternary::Zero)
-            .value() as f64;
-
-        let ate = y_pos - y_neg;
-
-        EffectEstimate {
-            average_treatment_effect: ate,
+    /// Effect in the DAG model (no samples). `None` if a node is unknown.
+    pub fn ate(&self, cause_node: usize, outcome_node: usize) -> Option<EffectEstimate> {
+        let under = |v| {
+            Intervention::new(cause_node, v)
+                .interventional_value(&self.dag, outcome_node)
+                .map(|y| y.value() as f64)
+        };
+        let y_pos = under(Ternary::Pos)?;
+        let y_neg = under(Ternary::Neg)?;
+        Some(EffectEstimate {
+            average_treatment_effect: y_pos - y_neg,
             effect_positive: y_pos,
             effect_negative: y_neg,
-            effect_neutral: 0.0,
-        }
+            effect_neutral: under(Ternary::Zero)?,
+        })
     }
 
-    /// Estimate using observational data (backdoor adjustment)
+    /// Backdoor adjustment by stratification:
+    /// `sum over z of P(z) * (E[y | +1, z] - E[y | -1, z])`.
+    /// `P(z)` counts all samples, including those with cause `Zero`. The result
+    /// is causal only if `confounders` really is a valid adjustment set; this
+    /// function does not check that against a graph.
     pub fn ate_backdoor(
         &self,
         samples: &[Sample],
         cause_node: usize,
         outcome_node: usize,
         confounders: &[usize],
-    ) -> f64 {
-        let n = samples.len() as f64;
-        if n == 0.0 {
-            return 0.0;
+    ) -> Result<f64, EffectError> {
+        if confounders
+            .iter()
+            .any(|&c| c == cause_node || c == outcome_node)
+        {
+            return Err(EffectError::BadAdjustmentSet);
         }
-
-        // Stratify by confounder values and compute weighted ATE
-        let mut total_effect = 0.0;
-
-        // For simplicity, compute difference in means conditioned on confounders
-        let mut sum_treated = 0.0;
-        let mut count_treated = 0.0;
-        let mut sum_control = 0.0;
-        let mut count_control = 0.0;
-
+        if samples.is_empty() {
+            return Err(EffectError::NoSamples);
+        }
+        let get = |s: &Sample, node: usize| {
+            s.get(&node)
+                .map(|v| v.value())
+                .ok_or(EffectError::MissingValue(node))
+        };
+        let mut strata: BTreeMap<Vec<i8>, Stratum> = BTreeMap::new();
         for s in samples {
-            let cause = s.get(&cause_node).map(|v| v.value()).unwrap_or(0);
-            let outcome = s
-                .get(&outcome_node)
-                .map(|v| v.value() as f64)
-                .unwrap_or(0.0);
-
-            if cause > 0 {
-                sum_treated += outcome;
-                count_treated += 1.0;
-            } else if cause < 0 {
-                sum_control += outcome;
-                count_control += 1.0;
+            let z = confounders
+                .iter()
+                .map(|&c| get(s, c))
+                .collect::<Result<Vec<_>, _>>()?;
+            let cause = get(s, cause_node)?;
+            let outcome = get(s, outcome_node)? as f64;
+            let stratum = strata.entry(z).or_default();
+            stratum.0 += 1.0;
+            if cause != 0 {
+                let arm = &mut stratum.1[usize::from(cause > 0)];
+                arm.0 += outcome;
+                arm.1 += 1.0;
             }
         }
-
-        if count_treated > 0.0 && count_control > 0.0 {
-            total_effect = (sum_treated / count_treated) - (sum_control / count_control);
+        let mut total = 0.0;
+        for (size, [control, treated]) in strata.values() {
+            if control.1 == 0.0 || treated.1 == 0.0 {
+                return Err(EffectError::NoOverlap);
+            }
+            total += size * (treated.0 / treated.1 - control.0 / control.1);
         }
-
-        total_effect
+        Ok(total / samples.len() as f64)
     }
 
-    /// Conditional Average Treatment Effect (CATE)
+    /// Unadjusted difference of means among samples that have
+    /// `condition_node == condition_value`.
     pub fn cate(
         &self,
         samples: &[Sample],
@@ -648,27 +686,38 @@ impl EffectEstimator {
         outcome_node: usize,
         condition_node: usize,
         condition_value: Ternary,
-    ) -> f64 {
+    ) -> Result<f64, EffectError> {
+        if samples.iter().any(|s| !s.contains_key(&condition_node)) {
+            return Err(EffectError::MissingValue(condition_node));
+        }
         let filtered: Vec<Sample> = samples
             .iter()
             .filter(|s| s.get(&condition_node) == Some(&condition_value))
             .cloned()
             .collect();
-
         self.ate_backdoor(&filtered, cause_node, outcome_node, &[])
     }
 
-    /// Propensity score (simple version for ternary)
-    pub fn propensity_score(samples: &[Sample], cause_node: usize, covariates: &[usize]) -> f64 {
-        let n = samples.len() as f64;
-        if n == 0.0 {
-            return 1.0 / 3.0;
+    /// Share of treated (+1) samples among those matching every `(node, value)`
+    /// in `given`. `None` if none match, or a sample lacks a node asked about.
+    pub fn propensity_score(
+        samples: &[Sample],
+        cause_node: usize,
+        given: &[(usize, Ternary)],
+    ) -> Option<f64> {
+        let (mut matched, mut treated) = (0usize, 0usize);
+        for s in samples {
+            let mut matches = true;
+            for &(node, value) in given {
+                matches &= *s.get(&node)? == value;
+            }
+            let cause = *s.get(&cause_node)?;
+            if matches {
+                matched += 1;
+                treated += usize::from(cause == Ternary::Pos);
+            }
         }
-        let treated = samples
-            .iter()
-            .filter(|s| s.get(&cause_node).map(|v| v.value()).unwrap_or(0) > 0)
-            .count() as f64;
-        treated / n
+        (matched > 0).then(|| treated as f64 / matched as f64)
     }
 }
 
@@ -762,7 +811,7 @@ mod tests {
         dag.add_edge(a, b, 1.0);
         let intervention = Intervention::new(a, Ternary::Neg);
         let result = intervention.interventional_value(&dag, b);
-        assert_eq!(result, Ternary::Neg);
+        assert_eq!(result, Some(Ternary::Neg));
     }
 
     #[test]
@@ -789,7 +838,7 @@ mod tests {
         let engine = CounterfactualEngine::new(dag);
         let result =
             engine.counterfactual(&[(a, Ternary::Pos), (b, Ternary::Pos)], a, Ternary::Neg, b);
-        assert_eq!(result, Ternary::Neg);
+        assert_eq!(result, Some(Ternary::Neg));
     }
 
     #[test]
@@ -799,7 +848,10 @@ mod tests {
         let b = dag.add_node("B", Ternary::Zero);
         dag.add_edge(a, b, 1.0);
         let engine = CounterfactualEngine::new(dag);
-        assert!(engine.necessity(a, Ternary::Pos, b, Ternary::Pos));
+        assert_eq!(
+            engine.necessity(a, Ternary::Pos, b, Ternary::Pos),
+            Some(true)
+        );
     }
 
     #[test]
@@ -809,7 +861,7 @@ mod tests {
         let b = dag.add_node("B", Ternary::Zero);
         dag.add_edge(a, b, 1.0);
         let engine = CounterfactualEngine::new(dag);
-        assert!(engine.sufficiency(a, Ternary::Pos, b));
+        assert_eq!(engine.sufficiency(a, Ternary::Pos, b), Some(true));
     }
 
     #[test]
@@ -821,9 +873,9 @@ mod tests {
         dag.add_edge(a, b, 1.0);
         dag.add_edge(b, c, 1.0);
         // A and C should not be d-separated given empty set (chain)
-        assert!(!dag.d_separated(a, c, &HashSet::new()));
+        assert_eq!(dag.d_separated(a, c, &HashSet::new()), Some(false));
         // A and C should be d-separated given {B}
-        assert!(dag.d_separated(a, c, &HashSet::from([b])));
+        assert_eq!(dag.d_separated(a, c, &HashSet::from([b])), Some(true));
     }
 
     #[test]
@@ -856,9 +908,9 @@ mod tests {
             s.insert(2, Ternary::Zero); // C independent
             samples.push(s);
         }
-        let dag = discovery.discover(&samples, 0.3);
+        let found = discovery.discover(&samples, 0.3).unwrap();
         // Should find edge from A to B
-        assert!(dag.edges().iter().any(|e| e.from == 0 && e.to == 1));
+        assert!(found.iter().any(|&(x, y, _)| (x, y) == (0, 1)));
     }
 
     #[test]
@@ -877,7 +929,7 @@ mod tests {
             s.insert(1, v); // Perfect correlation
             samples.push(s);
         }
-        let corr = CausalDiscovery::correlation(&samples, 0, 1);
+        let corr = CausalDiscovery::correlation(&samples, 0, 1).unwrap();
         assert!((corr - 1.0).abs() < 0.01);
     }
 
@@ -888,7 +940,7 @@ mod tests {
         let b = dag.add_node("B", Ternary::Zero);
         dag.add_edge(a, b, 1.0);
         let estimator = EffectEstimator::new(dag);
-        let effect = estimator.ate(a, b);
+        let effect = estimator.ate(a, b).unwrap();
         // do(A=1) -> B=1, do(A=-1) -> B=-1, ATE = 1 - (-1) = 2
         assert!((effect.average_treatment_effect - 2.0).abs() < 0.01);
     }
@@ -916,7 +968,7 @@ mod tests {
         }
 
         let estimator = EffectEstimator::new(dag);
-        let ate = estimator.ate_backdoor(&samples, 0, 1, &[]);
+        let ate = estimator.ate_backdoor(&samples, 0, 1, &[]).unwrap();
         assert!(ate > 0.0); // Positive treatment effect
     }
 
@@ -935,7 +987,120 @@ mod tests {
             s.insert(0, t);
             samples.push(s);
         }
-        let ps = EffectEstimator::propensity_score(&samples, 0, &[1]);
+        let ps = EffectEstimator::propensity_score(&samples, 0, &[]).unwrap();
         assert!((ps - (30.0 / 90.0)).abs() < 0.01);
+    }
+
+    use Ternary::{Neg, Pos, Zero};
+
+    fn chain() -> CausalDAG {
+        let mut d = CausalDAG::new();
+        for n in ["a", "b", "c"] {
+            d.add_node(n, Zero);
+        }
+        d.add_edge(0, 1, 1.0);
+        d.add_edge(1, 2, 1.0);
+        d
+    }
+
+    #[test]
+    fn intervening_in_the_middle_of_a_chain_reaches_the_end() {
+        let e = CounterfactualEngine::new(chain());
+        assert_eq!(e.sufficiency(1, Pos, 2), Some(true));
+        assert_eq!(e.necessity(1, Pos, 2, Pos), Some(true));
+        assert_eq!(e.sufficiency(1, Pos, 9), None);
+        assert_eq!(e.counterfactual(&[(0, Pos), (1, Neg)], 0, Neg, 2), None);
+    }
+
+    #[test]
+    fn bad_edges_are_refused() {
+        let mut d = chain();
+        assert!(!d.add_edge(0, 1, 1.0));
+        assert!(!d.add_edge(0, 2, f64::NAN));
+        assert_eq!(d.d_separated(0, 7, &HashSet::new()), None);
+    }
+
+    #[test]
+    fn confounding_is_adjusted_away() {
+        let mut v = vec![];
+        for (z, t, n) in [(Pos, Pos, 8), (Pos, Neg, 2), (Neg, Pos, 2), (Neg, Neg, 8)] {
+            for _ in 0..n {
+                v.push(Sample::from([(0, z), (1, t), (2, z)]));
+            }
+        }
+        let e = EffectEstimator::new(CausalDAG::new());
+        assert!(e.ate_backdoor(&v, 1, 2, &[0]).unwrap().abs() < 1e-12);
+        assert!((e.ate_backdoor(&v, 1, 2, &[]).unwrap() - 1.2).abs() < 1e-12);
+        let p = EffectEstimator::propensity_score(&v, 1, &[(0, Pos)]);
+        assert_eq!(p, Some(0.8));
+        assert_eq!(
+            e.ate_backdoor(&v, 1, 2, &[9]),
+            Err(EffectError::MissingValue(9))
+        );
+        assert_eq!(e.ate_backdoor(&[], 1, 2, &[]), Err(EffectError::NoSamples));
+        assert_eq!(
+            e.ate_backdoor(&v[..8], 1, 2, &[0]),
+            Err(EffectError::NoOverlap)
+        );
+    }
+
+    /// d-separation against listing every simple path (fixed seed).
+    #[test]
+    fn d_separation_matches_path_enumeration() {
+        fn open_path(d: &CausalDAG, path: &mut Vec<usize>, y: usize, z: &HashSet<usize>) -> bool {
+            let last = *path.last().unwrap();
+            if last == y {
+                return path.windows(3).all(|w| {
+                    let collider =
+                        d.parents_of(w[1]).contains(&w[0]) && d.parents_of(w[1]).contains(&w[2]);
+                    if collider {
+                        z.contains(&w[1]) || d.descendants(w[1]).iter().any(|v| z.contains(v))
+                    } else {
+                        !z.contains(&w[1])
+                    }
+                });
+            }
+            let mut next = d.parents_of(last);
+            next.extend(d.children_of(last));
+            next.into_iter().any(|v| {
+                if path.contains(&v) {
+                    return false;
+                }
+                path.push(v);
+                let found = open_path(d, path, y, z);
+                path.pop();
+                found
+            })
+        }
+        let mut seed = 7u64;
+        let mut rnd = move |m: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % m
+        };
+        for _ in 0..3000 {
+            let n = 2 + rnd(5) as usize;
+            let mut d = CausalDAG::new();
+            for _ in 0..n {
+                d.add_node("v", Zero);
+            }
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if rnd(5) < 2 {
+                        d.add_edge(i, j, 1.0);
+                    }
+                }
+            }
+            let x = rnd(n as u64) as usize;
+            let y = (x + 1 + rnd(n as u64 - 1) as usize) % n;
+            let z: HashSet<usize> = (0..n)
+                .filter(|&v| v != x && v != y && rnd(3) == 0)
+                .collect();
+            let expected = !open_path(&d, &mut vec![x], y, &z);
+            assert_eq!(
+                d.d_separated(x, y, &z),
+                Some(expected),
+                "{d:?} {x} {y} {z:?}"
+            );
+        }
     }
 }
