@@ -60,7 +60,9 @@ fn rand_ternary() -> u8 {
     }
     STATE.with(|s| {
         let mut v = s.get();
-        v = v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        v = v
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         s.set(v);
         ((v >> 33) % 3) as u8
     })
@@ -88,8 +90,8 @@ pub struct CausalEdge {
 pub struct CausalDAG {
     nodes: Vec<CausalNode>,
     edges: Vec<CausalEdge>,
-    adj: HashMap<usize, Vec<usize>>,       // parent -> children
-    parents: HashMap<usize, Vec<usize>>,   // child -> parents
+    adj: HashMap<usize, Vec<usize>>,     // parent -> children
+    parents: HashMap<usize, Vec<usize>>, // child -> parents
 }
 
 impl CausalDAG {
@@ -206,7 +208,9 @@ impl CausalDAG {
             let mut sum = 0.0;
             for &pid in &parent_ids {
                 let pv = self.nodes[pid].value.value() as f64;
-                let strength = self.edges.iter()
+                let strength = self
+                    .edges
+                    .iter()
                     .find(|e| e.from == pid && e.to == node_id)
                     .map(|e| e.strength)
                     .unwrap_or(1.0);
@@ -317,7 +321,8 @@ impl Intervention {
     pub fn apply(&self, dag: &mut CausalDAG) {
         dag.set_node_value(self.node, self.value);
         // Cut all incoming edges to the intervened node
-        let parents_to_remove: Vec<usize> = dag.parents.get(&self.node).cloned().unwrap_or_default();
+        let parents_to_remove: Vec<usize> =
+            dag.parents.get(&self.node).cloned().unwrap_or_default();
         dag.edges.retain(|e| e.to != self.node);
         dag.parents.insert(self.node, Vec::new());
         // Clean up adj: remove self.node from parent adjacency lists
@@ -330,14 +335,12 @@ impl Intervention {
     }
 
     /// Compute the interventional distribution: P(Y | do(X = x))
-    pub fn interventional_value(
-        &self,
-        dag: &CausalDAG,
-        outcome_node: usize,
-    ) -> Ternary {
+    pub fn interventional_value(&self, dag: &CausalDAG, outcome_node: usize) -> Ternary {
         let mut modified = dag.clone();
         self.apply(&mut modified);
-        modified.get_node_value(outcome_node).unwrap_or(Ternary::Zero)
+        modified
+            .get_node_value(outcome_node)
+            .unwrap_or(Ternary::Zero)
     }
 }
 
@@ -371,7 +374,9 @@ impl CounterfactualEngine {
         intervention.apply(&mut abduced);
 
         // Step 3: Prediction - read outcome
-        abduced.get_node_value(outcome_node).unwrap_or(Ternary::Zero)
+        abduced
+            .get_node_value(outcome_node)
+            .unwrap_or(Ternary::Zero)
     }
 
     /// Compute the "necessity" of a cause: would Y still have happened without X?
@@ -386,21 +391,20 @@ impl CounterfactualEngine {
         // Set cause to neutral
         dag_without.set_node_value(cause_node, Ternary::Zero);
         dag_without.propagate();
-        let effect_without = dag_without.get_node_value(effect_node).unwrap_or(Ternary::Zero);
+        let effect_without = dag_without
+            .get_node_value(effect_node)
+            .unwrap_or(Ternary::Zero);
         effect_without != observed_effect
     }
 
     /// Compute the "sufficiency" of a cause: does X always produce Y?
-    pub fn sufficiency(
-        &self,
-        cause_node: usize,
-        cause_value: Ternary,
-        effect_node: usize,
-    ) -> bool {
+    pub fn sufficiency(&self, cause_node: usize, cause_value: Ternary, effect_node: usize) -> bool {
         let mut dag_with = self.dag.clone();
         dag_with.set_node_value(cause_node, cause_value);
         dag_with.propagate();
-        let effect_with = dag_with.get_node_value(effect_node).unwrap_or(Ternary::Zero);
+        let effect_with = dag_with
+            .get_node_value(effect_node)
+            .unwrap_or(Ternary::Zero);
         effect_with.value() * cause_value.value() > 0
     }
 }
@@ -427,8 +431,16 @@ impl CausalDiscovery {
         if n == 0.0 {
             return 0.0;
         }
-        let mean_x: f64 = samples.iter().map(|s| s.get(&x).map(|v| v.value() as f64).unwrap_or(0.0)).sum::<f64>() / n;
-        let mean_y: f64 = samples.iter().map(|s| s.get(&y).map(|v| v.value() as f64).unwrap_or(0.0)).sum::<f64>() / n;
+        let mean_x: f64 = samples
+            .iter()
+            .map(|s| s.get(&x).map(|v| v.value() as f64).unwrap_or(0.0))
+            .sum::<f64>()
+            / n;
+        let mean_y: f64 = samples
+            .iter()
+            .map(|s| s.get(&y).map(|v| v.value() as f64).unwrap_or(0.0))
+            .sum::<f64>()
+            / n;
 
         let mut cov = 0.0;
         let mut var_x = 0.0;
@@ -560,12 +572,18 @@ impl EffectEstimator {
         let mut dag_pos = self.dag.clone();
         let int_pos = Intervention::new(cause_node, Ternary::Pos);
         int_pos.apply(&mut dag_pos);
-        let y_pos = dag_pos.get_node_value(outcome_node).unwrap_or(Ternary::Zero).value() as f64;
+        let y_pos = dag_pos
+            .get_node_value(outcome_node)
+            .unwrap_or(Ternary::Zero)
+            .value() as f64;
 
         let mut dag_neg = self.dag.clone();
         let int_neg = Intervention::new(cause_node, Ternary::Neg);
         int_neg.apply(&mut dag_neg);
-        let y_neg = dag_neg.get_node_value(outcome_node).unwrap_or(Ternary::Zero).value() as f64;
+        let y_neg = dag_neg
+            .get_node_value(outcome_node)
+            .unwrap_or(Ternary::Zero)
+            .value() as f64;
 
         let ate = y_pos - y_neg;
 
@@ -601,7 +619,10 @@ impl EffectEstimator {
 
         for s in samples {
             let cause = s.get(&cause_node).map(|v| v.value()).unwrap_or(0);
-            let outcome = s.get(&outcome_node).map(|v| v.value() as f64).unwrap_or(0.0);
+            let outcome = s
+                .get(&outcome_node)
+                .map(|v| v.value() as f64)
+                .unwrap_or(0.0);
 
             if cause > 0 {
                 sum_treated += outcome;
@@ -628,7 +649,8 @@ impl EffectEstimator {
         condition_node: usize,
         condition_value: Ternary,
     ) -> f64 {
-        let filtered: Vec<Sample> = samples.iter()
+        let filtered: Vec<Sample> = samples
+            .iter()
             .filter(|s| s.get(&condition_node) == Some(&condition_value))
             .cloned()
             .collect();
@@ -642,7 +664,8 @@ impl EffectEstimator {
         if n == 0.0 {
             return 1.0 / 3.0;
         }
-        let treated = samples.iter()
+        let treated = samples
+            .iter()
             .filter(|s| s.get(&cause_node).map(|v| v.value()).unwrap_or(0) > 0)
             .count() as f64;
         treated / n
@@ -764,12 +787,8 @@ mod tests {
         let b = dag.add_node("B", Ternary::Zero);
         dag.add_edge(a, b, 1.0);
         let engine = CounterfactualEngine::new(dag);
-        let result = engine.counterfactual(
-            &[(a, Ternary::Pos), (b, Ternary::Pos)],
-            a,
-            Ternary::Neg,
-            b,
-        );
+        let result =
+            engine.counterfactual(&[(a, Ternary::Pos), (b, Ternary::Pos)], a, Ternary::Neg, b);
         assert_eq!(result, Ternary::Neg);
     }
 
@@ -825,7 +844,13 @@ mod tests {
         let mut samples = Vec::new();
         for i in 0..100 {
             let mut s = Sample::new();
-            let a = if i % 3 == 0 { Ternary::Pos } else if i % 3 == 1 { Ternary::Neg } else { Ternary::Zero };
+            let a = if i % 3 == 0 {
+                Ternary::Pos
+            } else if i % 3 == 1 {
+                Ternary::Neg
+            } else {
+                Ternary::Zero
+            };
             s.insert(0, a);
             s.insert(1, a); // B correlates with A
             s.insert(2, Ternary::Zero); // C independent
@@ -841,7 +866,13 @@ mod tests {
         let mut samples = Vec::new();
         for i in 0..30 {
             let mut s = Sample::new();
-            let v = if i < 10 { Ternary::Pos } else if i < 20 { Ternary::Neg } else { Ternary::Zero };
+            let v = if i < 10 {
+                Ternary::Pos
+            } else if i < 20 {
+                Ternary::Neg
+            } else {
+                Ternary::Zero
+            };
             s.insert(0, v);
             s.insert(1, v); // Perfect correlation
             samples.push(s);
@@ -872,7 +903,13 @@ mod tests {
         let mut samples = Vec::new();
         for i in 0..60 {
             let mut s = Sample::new();
-            let t = if i < 20 { Ternary::Pos } else if i < 40 { Ternary::Neg } else { Ternary::Zero };
+            let t = if i < 20 {
+                Ternary::Pos
+            } else if i < 40 {
+                Ternary::Neg
+            } else {
+                Ternary::Zero
+            };
             s.insert(0, t);
             s.insert(1, t); // Outcome matches treatment
             samples.push(s);
@@ -888,7 +925,13 @@ mod tests {
         let mut samples = Vec::new();
         for i in 0..90 {
             let mut s = Sample::new();
-            let t = if i < 30 { Ternary::Pos } else if i < 60 { Ternary::Neg } else { Ternary::Zero };
+            let t = if i < 30 {
+                Ternary::Pos
+            } else if i < 60 {
+                Ternary::Neg
+            } else {
+                Ternary::Zero
+            };
             s.insert(0, t);
             samples.push(s);
         }
