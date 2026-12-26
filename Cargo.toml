@@ -1,10 +1,10 @@
 [package]
 repository = "https://github.com/SuperInstance/ternary-causality"
 name = "ternary-causality"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
-description = "Causal inference for ternary strategy systems: CausalDAG, Intervention, CounterfactualEngine, CausalDiscovery, EffectEstimator"
+description = "Causal inference for ternary strategy systems: CausalDAG, Intervention, CounterfactualEngine, pairwise associations, EffectEstimator"
 keywords = ["causal", "inference", "ternary", "dag", "do-calculus"]
 categories = ["science", "algorithms"]
 

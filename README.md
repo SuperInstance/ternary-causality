@@ -1,10 +1,10 @@
 # Ternary Causality
 
-**Ternary Causality** provides causal inference for ternary strategy systems — featuring CausalDAG construction, do-calculus interventions, counterfactual reasoning, causal discovery from observational data, and treatment effect estimation.
+**Ternary Causality** provides causal inference for ternary strategy systems — featuring CausalDAG construction, do-calculus interventions, counterfactual reasoning, association search in observational data, and treatment effect estimation.
 
 ## Why It Matters
 
-Correlation doesn't imply causation. When fleet agents change strategies, we need to know: did the strategy change cause the outcome, or was a confounder responsible? Ternary Causality provides Pearl's do-calculus adapted for ternary variables {-1, 0, +1}, enabling intervention analysis ("what if we forced strategy +1?"), counterfactual reasoning ("what would have happened with strategy -1?"), and effect estimation (ATE, CATE). This moves fleet optimization from observational to causal.
+Correlation doesn't imply causation. When fleet agents change strategies, we need to know: did the strategy change cause the outcome, or was a confounder responsible? Ternary Causality provides Pearl's do-calculus adapted for ternary variables {-1, 0, +1}, enabling intervention analysis ("what if we forced strategy +1?"), counterfactual reasoning ("what would have happened with strategy -1?"), and effect estimation (ATE, CATE). This helps move fleet optimization from observational to causal.
 
 ## How It Works
 
@@ -14,85 +14,70 @@ A directed acyclic graph where nodes are ternary variables and edges represent c
 
 ```
 A → B → C
-     ↗
-A → D
-
-CausalDAG {
-    nodes: HashSet<Variable>,
-    edges: HashSet<(Variable, Variable)>,  // (cause → effect)
-}
+D → B
 ```
 
-Topological sort: **O(V + E)** (Kahn's algorithm). Cycle detection: **O(V + E)** (DFS).
+Topological sort uses Kahn's algorithm. `add_edge` refuses cycles (breadth-first search).
 
 ### Do-Calculus Intervention
 
-`do(X = x)` forces X to value x, severing incoming edges:
-
-```
-P(Y | do(X=x)) = Σ_z P(Y | X=x, Z=z) · P(Z=z)
-```
-
-This differs from observational P(Y | X=x) because it removes confounding paths through X's parents.
-
-Implementation:
-1. Find parents of X: **O(V)**
-2. Backdoor adjustment over parent set Z: **O(|Z| · 3^|Z|)** (ternary enumeration)
+`do(X = x)` forces X to value x and severs its incoming edges, then every node
+with parents is recomputed: the strength-weighted sum of its parents, `+1` above
+0.5, `-1` below -0.5, else `0`. The model is deterministic; there are no
+probabilities in it.
 
 ### Counterfactual Engine
 
-"Given we observed X=x, Y=y, what would Y have been if X=x'?"
+"Given we observed X=x, Y=y, what would Y have been if X=x'?" The nodes without
+parents are the background conditions. Observed values set them, the observation
+is checked against the model, then the intervention is applied. An impossible
+observation gives `None`.
 
-Three-step procedure (Pearl):
-1. **Abduction**: Update P(U | evidence) — posterior over exogenous variables
-2. **Action**: Set X = x' in the structural model
-3. **Prediction**: Compute P(Y | modified model)
+### Associations
 
-Counterfactual: **O(3^|U|)** in general, **O(|U|)** for linear models.
-
-### Causal Discovery
-
-Learn causal structure from observational data using constraint-based (PC algorithm) or score-based methods:
-
-PC Algorithm:
-1. Start with complete graph
-2. Remove edge X-Y if conditional independence test passes
-3. Orient edges using collider detection (v-structures)
-
-CI test for ternary: χ² test on 3×3 contingency table. Cost: **O(N)** per test (N = samples). Total: **O(V² · N)** worst case.
+`CausalDiscovery` lists pairs whose correlation or mutual information passes a
+threshold. It does not learn a causal graph: pairs have no direction, and the
+threshold is not a significance test.
 
 ### Effect Estimation
 
 ```
-ATE (Average Treatment Effect) = E[Y | do(X=+1)] - E[Y | do(X=-1)]
-CATE (Conditional ATE) = ATE conditioned on subgroups
+ATE = E[Y | do(X=+1)] - E[Y | do(X=-1)]
 ```
 
-ATE estimation via backdoor adjustment: **O(|Z| · 3^|Z| · N)** for adjustment set Z and N samples.
+`ate` computes this in the DAG model. `ate_backdoor` estimates it from samples by
+stratifying on the confounders you name, and returns an error when a stratum
+lacks treated or control samples. It does not choose or check the adjustment set.
+`cate` is the unadjusted difference of means within one subgroup.
 
 ## Quick Start
 
 ```rust
-use ternary_causality::{CausalDAG, Ternary, Intervention};
+use ternary_causality::{CausalDAG, EffectEstimator, Ternary};
 
 let mut dag = CausalDAG::new();
-dag.add_edge("strategy", "performance");
-dag.add_edge("resources", "performance");
+let strategy = dag.add_node("strategy", Ternary::Zero);
+let performance = dag.add_node("performance", Ternary::Zero);
+dag.add_edge(strategy, performance, 1.0);
 
-let ate = dag.estimate_ate("strategy", "performance");
-println!("ATE of strategy on performance: {:.3}", ate);
+let estimate = EffectEstimator::new(dag).ate(strategy, performance).unwrap();
+println!("ATE: {:.1}", estimate.average_treatment_effect);
 ```
 
 ## API
 
 | Type | Description |
 |------|-------------|
-| `CausalDAG` | Directed acyclic graph of causal relationships |
-| `Intervention` | do-calculus intervention specification |
-| `CounterfactualEngine` | "What if?" reasoning |
-| `CausalDiscovery` | Learn structure from data (PC algorithm) |
-| `EffectEstimator` | ATE, CATE, and heterogeneous treatment effects |
+| `CausalDAG` | Directed acyclic graph, propagation, d-separation |
+| `Intervention` | do-calculus intervention |
+| `CounterfactualEngine` | "What if?" in the deterministic model |
+| `CausalDiscovery` | Pairwise associations in data |
+| `EffectEstimator` | ATE in the model; adjusted differences from samples |
 | `Ternary` | Neg (-1), Zero (0), Pos (+1) |
+
+## Version history
+
+- 0.2.0: real backdoor adjustment and counterfactuals; missing data is reported. See CHANGELOG.md and see crates.io.
 
 ## Architecture Notes
 
